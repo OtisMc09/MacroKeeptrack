@@ -1,0 +1,642 @@
+Bạn là senior full-stack developer. Hãy nâng cấp webapp Macro Tracking hiện tại để hỗ trợ lưu dữ liệu người dùng ở local storage phía máy/chạy local, không phụ thuộc vào localStorage của trình duyệt, và tạo Telegram bot để nhập liệu món ăn qua chat.
+
+# Mục tiêu
+
+Thêm 2 nhóm tính năng:
+
+1. Lưu data người dùng ở local của app/server, không lưu trong localStorage trình duyệt.
+2. Tạo Telegram bot để người dùng nhập món ăn từ Telegram chat bot và đồng bộ vào app.
+
+Stack hiện tại:
+
+* React + TypeScript + Vite
+* TailwindCSS
+* Đang dùng localStorage browser
+
+Cần nâng cấp sang mô hình:
+
+* Frontend React
+* Local backend Node.js/Express
+* Local database SQLite
+* Telegram Bot chạy trong cùng backend hoặc worker riêng
+
+---
+
+# 1. Chuyển lưu trữ từ browser localStorage sang local SQLite
+
+## Yêu cầu
+
+Không dùng `window.localStorage` để lưu dữ liệu chính nữa.
+
+Thay vào đó:
+
+* Tạo backend local bằng Node.js + Express
+* Dữ liệu lưu vào SQLite file trên máy local
+* Database file ví dụ: `data/macro-tracker.sqlite`
+* Frontend gọi API backend để đọc/ghi dữ liệu
+
+Cài thêm dependencies:
+
+```bash
+npm install express cors better-sqlite3 dotenv
+npm install -D concurrently @types/express @types/cors
+```
+
+Nếu dùng TypeScript backend thì thêm:
+
+```bash
+npm install -D tsx
+```
+
+## Package scripts
+
+Cập nhật `package.json`:
+
+```json
+{
+  "scripts": {
+    "dev": "concurrently \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:web": "vite",
+    "dev:server": "tsx server/index.ts",
+    "build": "vite build",
+    "preview": "vite preview"
+  }
+}
+```
+
+---
+
+# 2. Backend local API
+
+Tạo thư mục:
+
+```txt
+server/
+  index.ts
+  db.ts
+  schema.ts
+  routes/
+    auth.ts
+    profile.ts
+    fitnessGoal.ts
+    foods.ts
+    foodLogs.ts
+    telegram.ts
+  services/
+    nutrition.ts
+    telegramBot.ts
+```
+
+## SQLite schema
+
+Tạo các bảng:
+
+### users
+
+```sql
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+```
+
+Mật khẩu MVP có thể lưu local plain text vì app chạy local, nhưng cần comment rõ:
+
+* Đây chỉ là MVP local
+* Nếu deploy production thì phải hash bằng bcrypt
+
+### user_profiles
+
+```sql
+CREATE TABLE IF NOT EXISTS user_profiles (
+  user_id TEXT PRIMARY KEY,
+  name TEXT,
+  weight_kg REAL,
+  height_cm REAL,
+  body_fat_percent REAL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+```
+
+### fitness_goals
+
+```sql
+CREATE TABLE IF NOT EXISTS fitness_goals (
+  user_id TEXT PRIMARY KEY,
+  gender TEXT NOT NULL,
+  age INTEGER NOT NULL,
+  weight_current_kg REAL NOT NULL,
+  height_current_cm REAL NOT NULL,
+  body_fat_current_percent REAL NOT NULL,
+  weight_target_kg REAL NOT NULL,
+  body_fat_target_percent REAL NOT NULL,
+  target_weeks REAL NOT NULL,
+  training_frequency INTEGER NOT NULL,
+  lbm REAL NOT NULL,
+  bmr REAL NOT NULL,
+  tdee REAL NOT NULL,
+  calories_in REAL NOT NULL,
+  protein_g REAL NOT NULL,
+  carb_g REAL NOT NULL,
+  fat_g REAL NOT NULL,
+  fiber_g REAL NOT NULL,
+  warning TEXT,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+```
+
+### food_items
+
+```sql
+CREATE TABLE IF NOT EXISTS food_items (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  icon TEXT NOT NULL DEFAULT '🍽️',
+  calories_per_100g REAL NOT NULL,
+  carb_per_100g REAL NOT NULL,
+  fat_per_100g REAL NOT NULL,
+  protein_per_100g REAL NOT NULL,
+  fiber_per_100g REAL NOT NULL,
+  serving_units_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+```
+
+### food_logs
+
+```sql
+CREATE TABLE IF NOT EXISTS food_logs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  date TEXT NOT NULL,
+  food_id TEXT,
+  food_name TEXT NOT NULL,
+  food_icon TEXT NOT NULL DEFAULT '🍽️',
+  amount REAL NOT NULL,
+  unit TEXT NOT NULL,
+  grams REAL NOT NULL,
+  meal TEXT NOT NULL,
+  calories REAL NOT NULL,
+  carb REAL NOT NULL,
+  fat REAL NOT NULL,
+  protein REAL NOT NULL,
+  fiber REAL NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id),
+  FOREIGN KEY(food_id) REFERENCES food_items(id)
+);
+```
+
+### telegram_links
+
+```sql
+CREATE TABLE IF NOT EXISTS telegram_links (
+  user_id TEXT PRIMARY KEY,
+  telegram_chat_id TEXT NOT NULL UNIQUE,
+  telegram_username TEXT,
+  linked_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+```
+
+---
+
+# 3. API endpoints
+
+Tạo API prefix `/api`.
+
+## Auth
+
+### POST `/api/auth/login`
+
+Body:
+
+```ts
+{
+  username: string;
+  password: string;
+}
+```
+
+Logic:
+
+* username có thể là email hoặc tên tài khoản
+* password phải đúng 6 chữ số
+* Nếu user chưa tồn tại: tạo user mới
+* Nếu user đã tồn tại: kiểm tra password
+* Nếu sai password: trả 401 `{ message: "Sai mật khẩu" }`
+* Nếu đúng: trả user object
+
+Response:
+
+```ts
+{
+  user: {
+    id: string;
+    username: string;
+  }
+}
+```
+
+Frontend có thể lưu `currentUserId` trong memory hoặc sessionStorage chỉ để biết session hiện tại, nhưng data chính phải nằm ở SQLite.
+
+## Profile
+
+* GET `/api/users/:userId/profile`
+* PUT `/api/users/:userId/profile`
+
+Khi lưu fitness goal, cũng cập nhật profile.
+
+## Fitness goal
+
+* GET `/api/users/:userId/fitness-goal`
+* PUT `/api/users/:userId/fitness-goal`
+
+Backend nên tính lại calories/macros bằng cùng công thức trong `server/services/nutrition.ts`.
+
+Frontend có thể vẫn tính preview, nhưng source of truth là backend.
+
+## Food items
+
+* GET `/api/users/:userId/foods`
+* POST `/api/users/:userId/foods`
+* PUT `/api/users/:userId/foods/:foodId`
+* DELETE `/api/users/:userId/foods/:foodId`
+
+## Food logs
+
+* GET `/api/users/:userId/food-logs?date=YYYY-MM-DD`
+* GET `/api/users/:userId/food-logs/range?start=YYYY-MM-DD&end=YYYY-MM-DD`
+* POST `/api/users/:userId/food-logs`
+* DELETE `/api/users/:userId/food-logs/:logId`
+
+Khi tạo food log:
+
+* Backend nhận foodId, amount, unit, meal, date
+* Backend lấy food item
+* Convert unit sang grams
+* Tính calories/macros
+* Lưu vào SQLite
+
+---
+
+# 4. Frontend update
+
+Thay toàn bộ logic storage cũ trong `src/utils/storage.ts`.
+
+Tạo API client:
+
+```txt
+src/services/api.ts
+```
+
+Các function:
+
+* login(username, password)
+* getProfile(userId)
+* updateProfile(userId, payload)
+* getFitnessGoal(userId)
+* saveFitnessGoal(userId, payload)
+* getFoods(userId)
+* createFood(userId, payload)
+* updateFood(userId, foodId, payload)
+* deleteFood(userId, foodId)
+* getFoodLogsByDate(userId, date)
+* getFoodLogsByRange(userId, start, end)
+* createFoodLog(userId, payload)
+* deleteFoodLog(userId, logId)
+
+Frontend không gọi localStorage để lưu app data nữa.
+
+Có thể dùng sessionStorage cho:
+
+* `macro_app_current_user_id`
+* `macro_app_current_username`
+
+Không lưu foods, logs, profile, fitness goal vào localStorage.
+
+---
+
+# 5. Telegram Bot
+
+## Mục tiêu
+
+Tạo Telegram bot để người dùng nhập món ăn qua chat.
+
+Bot cần hỗ trợ:
+
+* Liên kết Telegram account với user trong app
+* Xem danh sách món ăn
+* Ghi nhật ký món ăn
+* Xem tổng calories/macros hôm nay
+
+Dùng package:
+
+```bash
+npm install node-telegram-bot-api
+npm install -D @types/node-telegram-bot-api
+```
+
+.env:
+
+```env
+TELEGRAM_BOT_TOKEN=your_bot_token_here
+PORT=4000
+```
+
+Nếu không có `TELEGRAM_BOT_TOKEN`, server vẫn chạy bình thường, chỉ log:
+`Telegram bot disabled: TELEGRAM_BOT_TOKEN is missing`
+
+## Linking Telegram với user
+
+Tạo trong app trang hoặc section “Kết nối Telegram”.
+
+Endpoint:
+
+* POST `/api/users/:userId/telegram/link-code`
+
+Tạo mã link code ngắn, ví dụ 6 ký tự:
+
+```txt
+A8K21P
+```
+
+Lưu tạm trong memory hoặc bảng `telegram_link_codes` nếu muốn bền hơn.
+
+Bot command:
+
+```txt
+/link A8K21P
+```
+
+Khi người dùng gửi `/link A8K21P`:
+
+* Bot lấy chatId
+* Tìm userId tương ứng với code
+* Lưu vào bảng `telegram_links`
+* Trả lời: “Đã kết nối Telegram với tài khoản Macro Tracking.”
+
+Tạo thêm bảng:
+
+```sql
+CREATE TABLE IF NOT EXISTS telegram_link_codes (
+  code TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id)
+);
+```
+
+Code hết hạn sau 10 phút.
+
+## Telegram commands
+
+Bot hỗ trợ:
+
+### `/start`
+
+Trả:
+
+```txt
+Chào bạn! Đây là Macro Tracking Bot.
+
+Lệnh hỗ trợ:
+/link <code> - Kết nối bot với tài khoản webapp
+/foods - Xem danh sách món ăn
+/log <món> <lượng> <đơn vị> <bữa> - Ghi món ăn
+/today - Xem tổng calories/macros hôm nay
+/help - Xem hướng dẫn
+```
+
+### `/help`
+
+Hiển thị hướng dẫn kèm ví dụ:
+
+```txt
+Ví dụ ghi món:
+ /log Ức gà 150 g Trưa
+ /log Trứng gà 2 quả Sáng
+ /log Sữa 250 ml Phụ
+```
+
+### `/foods`
+
+Nếu chưa link:
+
+```txt
+Bạn chưa kết nối tài khoản. Vào webapp để lấy mã và gửi /link <code>.
+```
+
+Nếu đã link:
+
+* Lấy food items của user
+* Trả danh sách tối đa 30 món
+* Format:
+
+```txt
+🍚 Cơm trắng
+🍗 Ức gà
+🥚 Trứng gà
+```
+
+### `/log <food name> <amount> <unit> <meal>`
+
+Ví dụ:
+
+```txt
+/log Ức gà 150 g Trưa
+/log Trứng gà 2 quả Sáng
+/log Sữa 250 ml Phụ
+```
+
+Logic:
+
+* Xác định user từ telegram_chat_id
+* Tìm món ăn theo tên gần đúng, không phân biệt hoa thường
+* Parse amount là number
+* Unit hỗ trợ:
+
+  * g
+  * kg
+  * quả
+  * tbsp
+  * ml
+  * l
+* Meal hỗ trợ:
+
+  * Sáng
+  * Trưa
+  * Tối
+  * Phụ
+* Nếu thiếu dữ liệu, trả hướng dẫn đúng format
+* Nếu không tìm thấy món, gợi ý dùng `/foods`
+* Nếu unit không được cấu hình cho món đó, trả:
+  “Món này chưa được cấu hình đơn vị <unit>. Hãy cập nhật trong webapp.”
+* Nếu thành công, tạo food log ngày hôm nay
+
+Response thành công:
+
+```txt
+Đã ghi nhận:
+🍗 Ức gà - 150 g - Trưa
+
+Calories: 248 kcal
+Protein: 46.5g
+Carb: 0g
+Fat: 5.4g
+Fiber: 0g
+```
+
+### `/today`
+
+Hiển thị tổng hôm nay:
+
+```txt
+Tổng hôm nay:
+Calories: 1,450 / 2,100 kcal
+Protein: 120 / 150g
+Carb: 160 / 220g
+Fat: 45 / 60g
+Fiber: 18 / 25g
+```
+
+Nếu chưa có mục tiêu, vẫn hiển thị consumed, target là `chưa thiết lập`.
+
+---
+
+# 6. Parser nhập liệu Telegram
+
+Tạo helper:
+
+```txt
+server/services/telegramParser.ts
+```
+
+Function:
+
+```ts
+parseLogCommand(text: string): {
+  foodName: string;
+  amount: number;
+  unit: UnitType;
+  meal: MealType;
+} | null
+```
+
+Cần xử lý tên món có khoảng trắng.
+
+Cách parse đơn giản:
+
+* Text sau `/log`
+* Token cuối là meal
+* Token áp cuối là unit
+* Token trước unit là amount
+* Phần còn lại là foodName
+
+Ví dụ:
+`/log Ức gà áp chảo 150 g Trưa`
+
+Parse:
+
+* foodName = `Ức gà áp chảo`
+* amount = 150
+* unit = g
+* meal = Trưa
+
+---
+
+# 7. Nutrition shared logic
+
+Tạo logic dùng chung backend:
+
+```txt
+server/services/nutrition.ts
+```
+
+Bao gồm:
+
+* calculateFitnessGoal(input)
+* convertToGrams(amount, unit, food)
+* calculateFoodLogNutrition(food, amount, unit)
+
+Đảm bảo công thức giống frontend cũ.
+
+---
+
+# 8. CORS và config
+
+Backend chạy port 4000.
+
+Frontend Vite gọi:
+
+```ts
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:4000/api";
+```
+
+.env example:
+
+```env
+PORT=4000
+TELEGRAM_BOT_TOKEN=
+```
+
+.env frontend:
+
+```env
+VITE_API_BASE_URL=http://localhost:4000/api
+```
+
+---
+
+# 9. Security notes
+
+Vì đây là app local MVP:
+
+* Có thể dùng password 6 số như yêu cầu cũ
+* Không cần JWT phức tạp
+* Không lưu dữ liệu chính ở browser localStorage
+* Không commit `.env`
+* Không commit file SQLite nếu chứa data thật
+* Thêm `.gitignore`:
+
+```txt
+.env
+data/*.sqlite
+data/*.sqlite-shm
+data/*.sqlite-wal
+```
+
+---
+
+# 10. Acceptance criteria
+
+Sau khi implement:
+
+* App chạy bằng `npm install` và `npm run dev`
+* Backend Express chạy trên port 4000
+* Frontend Vite chạy bình thường
+* SQLite database tự tạo trong thư mục `data`
+* Không còn dùng localStorage để lưu profile, food items, food logs, fitness goal
+* Login vẫn hoạt động với mật khẩu 6 số
+* Dashboard đọc dữ liệu từ backend
+* Macro tracker ghi log qua backend
+* Food manager thêm/sửa/xoá món qua backend
+* Fitness goal lưu qua backend và đồng bộ profile
+* Telegram bot chạy nếu có `TELEGRAM_BOT_TOKEN`
+* Telegram `/link` kết nối được user
+* Telegram `/foods` hiển thị danh sách món ăn
+* Telegram `/log` ghi món ăn vào SQLite
+* Telegram `/today` hiển thị tổng calories/macros hôm nay
+* Không làm mất các tính năng cũ
+* TypeScript không lỗi
+
+Hãy implement trực tiếp vào codebase hiện tại, không chỉ mô tả.
