@@ -1,8 +1,53 @@
-import { createId, getLocalDateKey, normalizeFoodLogEntry } from "../src/utils/calculations.js";
-import type { FoodEntry, FoodLogItem } from "../src/types.js";
+import {
+  calculateFoodLogEntry,
+  createId,
+  getLocalDateKey,
+  normalizeFoodLogEntry,
+  roundTo,
+} from "../src/utils/calculations.js";
+import { normalizeMeasurementUnits } from "../src/utils/measurementUnits.js";
+import type {
+  FitnessGoalResult,
+  FoodItem,
+  FoodLogEntry,
+  FoodLogItem,
+  MealType,
+  MeasurementUnit,
+} from "../src/types.js";
 import { db } from "./db.js";
 
 const TELEGRAM_API = "https://api.telegram.org";
+type MealKey = keyof typeof MEAL_LABELS;
+
+interface ParsedQuickLog {
+  mealType: MealKey;
+  mealLabel: string;
+  selectionText: string;
+}
+
+interface ParsedFoodSelection {
+  rawText: string;
+  food: FoodItem;
+  quantity: number;
+  unit: MeasurementUnit;
+}
+
+interface FoodSelectionError {
+  rawText: string;
+  message: string;
+}
+
+function normalizeLookupText(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "d")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 const MEAL_LABELS = {
   breakfast: "Sáng",
   lunch: "Trưa",
@@ -26,6 +71,170 @@ function mapMealLabel(mealType: string): string {
 function getFoodCatalog(userId: string) {
   const rows = db.prepare("SELECT * FROM food_items WHERE user_id = ? ORDER BY created_at DESC").all(userId) as any[];
   return rows.map((row) => JSON.parse(row.payload) as any);
+}
+
+function normalizeTelegramMealType(raw: string): MealKey | null {
+  const value = raw.trim().toLowerCase();
+  const normalized = normalizeLookupText(raw);
+
+  if (normalized === "breakfast" || normalized === "sang" || value === "sÃ¡ng") return "breakfast";
+  if (normalized === "lunch" || normalized === "trua" || value === "trÆ°a") return "lunch";
+  if (normalized === "dinner" || normalized === "toi" || value === "tá»‘i") return "dinner";
+  if (normalized === "snack" || normalized === "phu" || value === "phá»¥") return "snack";
+  return null;
+}
+
+function getFoodUnits(food: FoodItem): MeasurementUnit[] {
+  return normalizeMeasurementUnits(food.units);
+}
+
+function getDefaultUnit(food: FoodItem): MeasurementUnit {
+  return getFoodUnits(food)[0];
+}
+
+function formatFoodUnits(food: FoodItem): string {
+  return getFoodUnits(food).map((unit) => unit.label).join(", ");
+}
+
+function findUnit(food: FoodItem, rawUnit: string): MeasurementUnit | null {
+  const normalizedUnit = normalizeLookupText(rawUnit);
+  return getFoodUnits(food).find((unit) => normalizeLookupText(unit.label) === normalizedUnit) ?? null;
+}
+
+function parseQuantity(value: string): number | null {
+  const quantity = Number(value.replace(",", "."));
+  return Number.isFinite(quantity) && quantity > 0 ? quantity : null;
+}
+
+function formatQuantity(value: number): string {
+  return Number.isInteger(value) ? String(value) : String(roundTo(value, 2));
+}
+
+function findExactFood(foods: FoodItem[], normalizedText: string): FoodItem | null {
+  const numericIndex = Number(normalizedText);
+  if (Number.isInteger(numericIndex) && numericIndex >= 1 && numericIndex <= foods.length) {
+    return foods[numericIndex - 1];
+  }
+
+  return foods.find((food) => {
+    const normalizedName = normalizeLookupText(food.name);
+    const normalizedId = normalizeLookupText(food.id);
+    return normalizedName === normalizedText || normalizedId === normalizedText;
+  }) ?? null;
+}
+
+function parseFoodSelection(rawText: string, foods: FoodItem[]): ParsedFoodSelection | FoodSelectionError {
+  const cleaned = rawText.replace(/\s+/g, " ").trim();
+  const normalized = normalizeLookupText(cleaned);
+
+  if (!normalized) {
+    return {
+      rawText,
+      message: "Mục này đang trống.",
+    };
+  }
+
+  const exactFood = findExactFood(foods, normalized);
+  if (exactFood) {
+    return {
+      rawText: cleaned,
+      food: exactFood,
+      quantity: 1,
+      unit: getDefaultUnit(exactFood),
+    };
+  }
+
+  const sortedFoods = [...foods].sort(
+    (left, right) => normalizeLookupText(right.name).length - normalizeLookupText(left.name).length,
+  );
+
+  for (const food of sortedFoods) {
+    const normalizedName = normalizeLookupText(food.name);
+    if (!normalized.startsWith(`${normalizedName} `)) {
+      continue;
+    }
+
+    const remainder = normalized.slice(normalizedName.length).trim();
+    const quantityMatch = remainder.match(/^(\d+(?:[.,]\d+)?)(?:\s+(.+))?$/);
+
+    if (!quantityMatch) {
+      return {
+        rawText: cleaned,
+        message: `Không đọc được lượng ăn. Ví dụ: ${food.name} 1 ${getDefaultUnit(food).label}.`,
+      };
+    }
+
+    const quantity = parseQuantity(quantityMatch[1]);
+    if (!quantity) {
+      return {
+        rawText: cleaned,
+        message: "Số lượng phải lớn hơn 0.",
+      };
+    }
+
+    const rawUnit = quantityMatch[2]?.trim();
+    if (!rawUnit) {
+      return {
+        rawText: cleaned,
+        food,
+        quantity,
+        unit: getDefaultUnit(food),
+      };
+    }
+
+    const unit = findUnit(food, rawUnit);
+    if (!unit) {
+      return {
+        rawText: cleaned,
+        message: `Đơn vị "${rawUnit}" không có cho món ${food.name}. Đơn vị hợp lệ: ${formatFoodUnits(food)}.`,
+      };
+    }
+
+    return {
+      rawText: cleaned,
+      food,
+      quantity,
+      unit,
+    };
+  }
+
+  return {
+    rawText: cleaned,
+    message: "Không tìm thấy món này trong danh sách. Dùng /foods để xem danh sách món.",
+  };
+}
+
+function parseTelegramQuickLog(text: string): ParsedQuickLog | null {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  const separatorIndex = cleaned.indexOf(":");
+  if (separatorIndex <= 0 || separatorIndex === cleaned.length - 1) {
+    return null;
+  }
+
+  const mealType = normalizeTelegramMealType(cleaned.slice(0, separatorIndex));
+  if (!mealType) {
+    return null;
+  }
+
+  return {
+    mealType,
+    mealLabel: mapMealLabel(mealType),
+    selectionText: cleaned.slice(separatorIndex + 1).trim(),
+  };
+}
+
+export function parseTelegramFoodLogText(text: string, foods: FoodItem[]) {
+  const quick = parseTelegramQuickLog(text);
+  if (!quick) {
+    return null;
+  }
+
+  return {
+    quick,
+    selections: parseSelectionTokens(quick.selectionText).map((token) =>
+      parseFoodSelection(token, foods),
+    ),
+  };
 }
 
 function findFoodByReference(userId: string, candidate: string) {
@@ -148,8 +357,15 @@ function getTodayLogs(userId: string) {
   const today = getLocalDateKey();
   const rows = db.prepare("SELECT * FROM food_logs WHERE user_id = ? ORDER BY created_at DESC").all(userId) as any[];
   return rows
-    .map((row) => JSON.parse(row.payload))
-    .filter((entry) => entry.date === today);
+    .map((row) => {
+      try {
+        return normalizeFoodLogEntry(JSON.parse(row.payload));
+      } catch (error) {
+        console.error("Unable to parse food log payload", error);
+        return null;
+      }
+    })
+    .filter((entry): entry is FoodLogEntry => entry !== null && entry.date === today);
 }
 
 function deleteLatestLog(userId: string) {
@@ -184,6 +400,252 @@ async function sendMessage(chatId: number, text: string) {
   await telegramRequest("sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
 }
 
+function escapeTelegramHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function isParsedFoodSelection(selection: ParsedFoodSelection | FoodSelectionError): selection is ParsedFoodSelection {
+  return "food" in selection;
+}
+
+function formatNutrition(value: number): string {
+  return formatQuantity(roundTo(value, 1));
+}
+
+function summarizeFoodLogs(entries: FoodLogEntry[]) {
+  return entries.reduce(
+    (summary, entry) => ({
+      calories: summary.calories + (Number(entry.calories) || 0),
+      carb: summary.carb + (Number(entry.carb) || 0),
+      fat: summary.fat + (Number(entry.fat) || 0),
+      protein: summary.protein + (Number(entry.protein) || 0),
+    }),
+    { calories: 0, carb: 0, fat: 0, protein: 0 },
+  );
+}
+
+interface DailyStatusFoodItem {
+  mealLabel: string;
+  foodName: string;
+  quantity: number;
+  unit?: string;
+  calories: number;
+  carb: number;
+  fat: number;
+  protein: number;
+}
+
+function toSafeNumber(value: unknown, fallback = 0): number {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function formatStatusNumber(value: number, fractionDigits = 1): string {
+  return formatQuantity(roundTo(value, fractionDigits));
+}
+
+function formatCalories(value: number): string {
+  return formatStatusNumber(value, 0);
+}
+
+function formatBalance(consumed: number, target: number, unit: string, fractionDigits = 1): string {
+  const remaining = target - consumed;
+  const amount = formatStatusNumber(Math.abs(remaining), fractionDigits);
+  return remaining >= 0 ? `còn ${amount}${unit}` : `vượt ${amount}${unit}`;
+}
+
+function formatCaloriesBalance(consumed: number, target: number): string {
+  const remaining = target - consumed;
+  const amount = formatCalories(Math.abs(remaining));
+  return remaining >= 0 ? `Còn lại: ${amount} kcal` : `Đã vượt: ${amount} kcal`;
+}
+
+function getTelegramCommand(text: string): string {
+  const command = text.trim().split(/\s+/)[0] || "";
+  return command.split("@")[0].toLowerCase();
+}
+
+function isMacroStatusCommand(text: string): boolean {
+  return ["/status", "/today", "/macro", "/macros"].includes(getTelegramCommand(text));
+}
+
+function getFitnessGoal(userId: string): Partial<FitnessGoalResult> | null {
+  const row = db.prepare("SELECT * FROM fitness_goals WHERE user_id = ?").get(userId) as any;
+  if (!row) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(row.payload) as Partial<FitnessGoalResult>;
+  } catch (error) {
+    console.error("Unable to parse fitness goal payload", error);
+    return null;
+  }
+}
+
+function getEntryMealLabel(entry: FoodLogEntry): string {
+  const rawMeal = (entry as any).mealLabel ?? entry.meal ?? entry.mealType ?? "Bữa";
+  if (typeof rawMeal !== "string") {
+    return "Bữa";
+  }
+
+  const normalizedMealType = normalizeTelegramMealType(rawMeal);
+  return normalizedMealType ? mapMealLabel(normalizedMealType) : rawMeal;
+}
+
+function getStatusFoodItems(entries: FoodLogEntry[]): DailyStatusFoodItem[] {
+  return entries.flatMap((entry) => {
+    const fallbackItems: FoodLogItem[] = [
+      {
+        foodId: entry.foodItemId,
+        foodName: entry.foodName || entry.description || "Món ăn",
+        quantity: toSafeNumber(entry.amount, 1),
+        unit: entry.unit,
+        calories: toSafeNumber(entry.calories),
+        carb: toSafeNumber(entry.carb),
+        fat: toSafeNumber(entry.fat),
+        protein: toSafeNumber(entry.protein),
+        fiber: toSafeNumber(entry.fiber),
+      },
+    ];
+    const items = Array.isArray(entry.items) && entry.items.length > 0
+      ? entry.items
+      : fallbackItems;
+    const mealLabel = getEntryMealLabel(entry);
+    const hasSingleItem = items.length === 1;
+
+    return items.map((item) => ({
+      mealLabel,
+      foodName: item.foodName || entry.foodName || entry.description || "Món ăn",
+      quantity: toSafeNumber(item.quantity, toSafeNumber(entry.amount, 1)),
+      unit: item.unit ?? entry.unit,
+      calories: toSafeNumber(item.calories, hasSingleItem ? toSafeNumber(entry.calories) : 0),
+      carb: toSafeNumber(item.carb, hasSingleItem ? toSafeNumber(entry.carb) : 0),
+      fat: toSafeNumber(item.fat, hasSingleItem ? toSafeNumber(entry.fat) : 0),
+      protein: toSafeNumber(item.protein, hasSingleItem ? toSafeNumber(entry.protein) : 0),
+    }));
+  });
+}
+
+function formatStatusItemQuantity(item: DailyStatusFoodItem): string {
+  return item.unit
+    ? `${formatQuantity(item.quantity)} ${item.unit}`
+    : formatQuantity(item.quantity);
+}
+
+function appendFoodLogLines(lines: string[], entries: FoodLogEntry[]): void {
+  const allItems = getStatusFoodItems(entries);
+  if (allItems.length === 0) {
+    lines.push("Hôm nay chưa có món ăn nào được ghi nhận.");
+    return;
+  }
+
+  const visibleItems = allItems.slice(0, 20);
+  const hiddenCount = allItems.length - visibleItems.length;
+  const groupedItems = new Map<string, DailyStatusFoodItem[]>();
+  for (const item of visibleItems) {
+    const currentItems = groupedItems.get(item.mealLabel) ?? [];
+    currentItems.push(item);
+    groupedItems.set(item.mealLabel, currentItems);
+  }
+
+  const preferredMealOrder = [
+    MEAL_LABELS.breakfast,
+    MEAL_LABELS.lunch,
+    MEAL_LABELS.dinner,
+    MEAL_LABELS.snack,
+  ];
+  const orderedMealLabels = [
+    ...preferredMealOrder.filter((mealLabel) => groupedItems.has(mealLabel)),
+    ...Array.from(groupedItems.keys()).filter((mealLabel) => !preferredMealOrder.includes(mealLabel as any)),
+  ];
+
+  lines.push("🍽️ Đã ăn hôm nay:");
+  for (const mealLabel of orderedMealLabels) {
+    lines.push("");
+    lines.push(escapeTelegramHtml(mealLabel));
+    for (const item of groupedItems.get(mealLabel) ?? []) {
+      lines.push(
+        `- ${escapeTelegramHtml(item.foodName)} - ${escapeTelegramHtml(formatStatusItemQuantity(item))} - ${formatCalories(item.calories)} kcal (P ${formatNutrition(item.protein)}g, C ${formatNutrition(item.carb)}g, F ${formatNutrition(item.fat)}g)`,
+      );
+    }
+  }
+
+  if (hiddenCount > 0) {
+    lines.push("");
+    lines.push(`...và ${hiddenCount} món khác`);
+  }
+}
+
+function buildDailyMacroStatusMessage(userId: string): string {
+  const logs = getTodayLogs(userId);
+  const goal = getFitnessGoal(userId);
+  const summary = summarizeFoodLogs(logs);
+  const lines: string[] = ["📊 Macro hôm nay"];
+
+  if (goal) {
+    const targetCalories = toSafeNumber(goal.caloriesIn);
+    const targetProtein = toSafeNumber(goal.proteinGrams);
+    const targetCarb = toSafeNumber(goal.carbGrams);
+    const targetFat = toSafeNumber(goal.fatGrams);
+
+    lines.push(`Calories: ${formatCalories(summary.calories)} / ${formatCalories(targetCalories)} kcal`);
+    lines.push(formatCaloriesBalance(summary.calories, targetCalories));
+    lines.push(`Protein: ${formatNutrition(summary.protein)} / ${formatNutrition(targetProtein)}g - ${formatBalance(summary.protein, targetProtein, "g")}`);
+    lines.push(`Carbs: ${formatNutrition(summary.carb)} / ${formatNutrition(targetCarb)}g - ${formatBalance(summary.carb, targetCarb, "g")}`);
+    lines.push(`Fat: ${formatNutrition(summary.fat)} / ${formatNutrition(targetFat)}g - ${formatBalance(summary.fat, targetFat, "g")}`);
+  } else {
+    lines.push(`Calories đã tiêu thụ: ${formatCalories(summary.calories)} kcal`);
+    lines.push(`Protein: ${formatNutrition(summary.protein)}g`);
+    lines.push(`Carbs: ${formatNutrition(summary.carb)}g`);
+    lines.push(`Fat: ${formatNutrition(summary.fat)}g`);
+    lines.push("");
+    lines.push("Bạn chưa thiết lập mục tiêu macro. Hãy thiết lập trong webapp trước để xem phần còn lại.");
+  }
+
+  lines.push("");
+  appendFoodLogLines(lines, logs);
+  return lines.join("\n");
+}
+
+function getTelegramSyntaxHelp(): string {
+  return [
+    "Cú pháp không đúng. Ví dụ:",
+    "Sáng: cơm gà 1 phần",
+    "Trưa: cơm gà 1 phần, trứng luộc 2 quả, sữa 250 ml",
+    "",
+    "Nếu không nhập lượng, bot sẽ dùng 1 đơn vị mặc định của món.",
+    "Dùng /foods để xem món và đơn vị hợp lệ.",
+  ].join("\n");
+}
+
+function createTelegramFoodLog(
+  userId: string,
+  mealLabel: string,
+  mealType: string,
+  selection: ParsedFoodSelection,
+): FoodLogEntry {
+  const entry = calculateFoodLogEntry(
+    selection.food,
+    getLocalDateKey(),
+    selection.quantity,
+    selection.unit.label,
+    selection.unit.grams,
+    mealLabel as MealType,
+  );
+  const description = `${selection.food.name} ${formatQuantity(selection.quantity)} ${selection.unit.label}`;
+
+  return saveFoodLog(userId, {
+    ...entry,
+    mealType,
+    description,
+    foodName: selection.food.name,
+  });
+}
+
 export async function handleTelegramUpdate(update: any) {
   const message = update.message || update.edited_message;
   if (!message || !message.chat || !message.text) {
@@ -199,12 +661,20 @@ export async function handleTelegramUpdate(update: any) {
   }
 
   if (text.startsWith("/help")) {
-    await sendMessage(message.chat.id, "Cách dùng:\n- /foods → xem danh sách món ăn\n- /log → hướng dẫn ghi nhận\n- lunch: 1,3 → ghi nhận bữa trưa bằng ID món\n- dinner: trứng gà, chuối → ghi nhận bằng tên món\n\nNếu món không có trong danh sách, bot sẽ báo lỗi.");
+    await sendMessage(message.chat.id, "Cách dùng:\n- /foods → xem danh sách món ăn\n- /status → xem macro hôm nay\n- /log → hướng dẫn ghi nhận\n- Sáng: cơm gà 1 phần\n- Trưa: cơm gà 1 phần, trứng luộc 2 quả, sữa 250 ml\n\nNếu món không có trong danh sách, bot sẽ báo lỗi.");
     return;
   }
 
   if (text.startsWith("/log")) {
-    await sendMessage(message.chat.id, "Cách ghi nhận bằng Telegram:\n1. Chọn bữa ăn: breakfast / lunch / dinner / snack\n2. Chọn món từ /foods\n3. Gõ ví dụ: lunch: 1,3\n   hoặc dinner: trứng gà, chuối\n4. Bot sẽ kiểm tra món có tồn tại không trước khi lưu.");
+    await sendMessage(message.chat.id, [
+      "Cách ghi nhận bằng Telegram:",
+      "Sáng: cơm gà 1 phần",
+      "Trưa: cơm gà 1 phần, trứng luộc 2 quả, sữa 250 ml",
+      "Tối: cơm gà",
+      "",
+      "Tên bữa hỗ trợ: Sáng, Trưa, Tối, Phụ hoặc breakfast/lunch/dinner/snack.",
+      "Dùng /foods để xem đơn vị hợp lệ của từng món.",
+    ].join("\n"));
     return;
   }
 
@@ -241,20 +711,15 @@ export async function handleTelegramUpdate(update: any) {
       return;
     }
 
-    const lines = foods.map((food, index) => `${index + 1}. ${food.name} - ${Math.round(food.caloriesPer100g)} kcal`);
+    const lines = foods.map((food, index) =>
+      `${index + 1}. ${escapeTelegramHtml(food.name)} - đơn vị: ${escapeTelegramHtml(formatFoodUnits(food))} - ${Math.round(food.caloriesPer100g)} kcal/100g`,
+    );
     await sendMessage(message.chat.id, `Danh sách món ăn hiện có:\n${lines.join("\n")}`);
     return;
   }
 
-  if (text.startsWith("/today")) {
-    const todayLogs = getTodayLogs(linkedUser.id);
-    if (todayLogs.length === 0) {
-      await sendMessage(message.chat.id, "No food logs for today yet.");
-      return;
-    }
-
-    const lines = todayLogs.map((entry) => `• ${entry.mealLabel || entry.meal || "Bữa"}: ${entry.description} (${entry.calories || 0} kcal)`);
-    await sendMessage(message.chat.id, `Today's food logs:\n${lines.join("\n")}`);
+  if (isMacroStatusCommand(text)) {
+    await sendMessage(message.chat.id, buildDailyMacroStatusMessage(linkedUser.id));
     return;
   }
 
@@ -276,6 +741,71 @@ export async function handleTelegramUpdate(update: any) {
     return;
   }
 
+  const foodsForParsedLog = getFoodCatalog(linkedUser.id);
+  if (foodsForParsedLog.length === 0) {
+    await sendMessage(message.chat.id, "Bạn chưa có món ăn nào. Hãy thêm món ăn trên Web App trước.");
+    return;
+  }
+
+  const parsedLog = parseTelegramFoodLogText(text, foodsForParsedLog);
+  if (!parsedLog) {
+    await sendMessage(message.chat.id, getTelegramSyntaxHelp());
+    return;
+  }
+
+  try {
+    const savedSelections = parsedLog.selections
+      .filter(isParsedFoodSelection)
+      .map((selection) => ({
+        selection,
+        entry: createTelegramFoodLog(
+          linkedUser.id,
+          parsedLog.quick.mealLabel,
+          parsedLog.quick.mealType,
+          selection,
+        ),
+      }));
+    const failedSelections = parsedLog.selections.filter(
+      (selection): selection is FoodSelectionError => !isParsedFoodSelection(selection),
+    );
+
+    const responseLines: string[] = [];
+
+    if (savedSelections.length > 0) {
+      const totals = summarizeFoodLogs(savedSelections.map((item) => item.entry));
+      responseLines.push(`Đã lưu vào nhật ký ✅`);
+      responseLines.push(`Bữa ${escapeTelegramHtml(parsedLog.quick.mealLabel)}:`);
+      responseLines.push(
+        ...savedSelections.map(({ selection, entry }) =>
+          `- ${escapeTelegramHtml(selection.food.name)} ${formatQuantity(selection.quantity)} ${escapeTelegramHtml(selection.unit.label)} (${Math.round(entry.calories)} kcal, P ${formatNutrition(entry.protein)}g, C ${formatNutrition(entry.carb)}g, F ${formatNutrition(entry.fat)}g)`,
+        ),
+      );
+      responseLines.push("");
+      responseLines.push(
+        `Tổng: ${Math.round(totals.calories)} kcal | Protein ${formatNutrition(totals.protein)}g | Carb ${formatNutrition(totals.carb)}g | Fat ${formatNutrition(totals.fat)}g`,
+      );
+    }
+
+    if (failedSelections.length > 0) {
+      if (responseLines.length > 0) {
+        responseLines.push("");
+      }
+      responseLines.push("Chưa lưu được:");
+      responseLines.push(
+        ...failedSelections.map((item) =>
+          `- ${escapeTelegramHtml(item.rawText)}: ${escapeTelegramHtml(item.message)}`,
+        ),
+      );
+    }
+
+    await sendMessage(message.chat.id, responseLines.join("\n"));
+  } catch (error) {
+    console.error("Telegram save failed", error);
+    await sendMessage(message.chat.id, "I could not save that entry right now. Please try again.");
+  }
+  return;
+
+  /*
   const quick = parseQuickLog(text);
   if (!quick) {
     await sendMessage(message.chat.id, "Cú pháp không đúng. Ví dụ:\n- lunch: 1,3\n- dinner: trứng gà, chuối\n\nHoặc dùng /foods để xem danh sách món ăn hiện có.");
@@ -333,6 +863,10 @@ export async function handleTelegramUpdate(update: any) {
     console.error("Telegram save failed", error);
     await sendMessage(message.chat.id, "I could not save that entry right now. Please try again.");
   }
+}
+
+*/
+
 }
 
 export async function startTelegramPolling() {

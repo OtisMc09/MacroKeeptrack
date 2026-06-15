@@ -35,6 +35,10 @@ interface GoalForm {
 }
 
 type GoalErrors = Partial<Record<keyof GoalForm, string>>;
+type CustomTargetKey = "caloriesIn" | "proteinGrams" | "carbGrams" | "fatGrams";
+type CustomMacroKey = Exclude<CustomTargetKey, "caloriesIn">;
+type CustomTargetForm = Record<CustomTargetKey, string>;
+type CustomTargetErrors = Partial<Record<CustomTargetKey, string>>;
 
 function createInitialForm(
   profile: UserProfile,
@@ -154,6 +158,55 @@ const resultMetrics = [
   },
 ] as const;
 
+const customTargetFields: Array<{
+  key: CustomTargetKey;
+  label: string;
+  unit: string;
+  isCalculated?: boolean;
+}> = [
+  { key: "caloriesIn", label: "Calories/day", unit: "kcal", isCalculated: true },
+  { key: "proteinGrams", label: "Protein/day", unit: "g" },
+  { key: "carbGrams", label: "Carbs/day", unit: "g" },
+  { key: "fatGrams", label: "Fat/day", unit: "g" },
+];
+
+const emptyCustomTargetForm: CustomTargetForm = {
+  caloriesIn: "",
+  proteinGrams: "",
+  carbGrams: "",
+  fatGrams: "",
+};
+
+function calculateCaloriesFromMacros(
+  proteinGrams: number,
+  carbGrams: number,
+  fatGrams: number,
+): number {
+  return Math.round(proteinGrams * 4 + carbGrams * 4 + fatGrams * 9);
+}
+
+function createCustomTargetForm(goal: FitnessGoalResult): CustomTargetForm {
+  return {
+    caloriesIn: String(Math.max(0, Math.round(Number(goal.caloriesIn) || 0))),
+    proteinGrams: String(Math.max(0, Math.round(Number(goal.proteinGrams) || 0))),
+    carbGrams: String(Math.max(0, Math.round(Number(goal.carbGrams) || 0))),
+    fatGrams: String(Math.max(0, Math.round(Number(goal.fatGrams) || 0))),
+  };
+}
+
+function applyCustomTargets(
+  goal: FitnessGoalResult,
+  targets: Record<CustomTargetKey, number>,
+): FitnessGoalResult {
+  return {
+    ...goal,
+    caloriesIn: targets.caloriesIn,
+    proteinGrams: targets.proteinGrams,
+    carbGrams: targets.carbGrams,
+    fatGrams: targets.fatGrams,
+  };
+}
+
 export default function FitnessGoalPage({
   profile,
   savedGoal,
@@ -166,6 +219,12 @@ export default function FitnessGoalPage({
   );
   const [errors, setErrors] = useState<GoalErrors>({});
   const [result, setResult] = useState<FitnessGoalResult | null>(savedGoal);
+  const [customTargets, setCustomTargets] = useState<CustomTargetForm>(() =>
+    savedGoal ? createCustomTargetForm(savedGoal) : emptyCustomTargetForm,
+  );
+  const [customTargetErrors, setCustomTargetErrors] =
+    useState<CustomTargetErrors>({});
+  const [hasCustomTargetOverride, setHasCustomTargetOverride] = useState(false);
 
   function validate(): FitnessGoalInput | null {
     const nextErrors: GoalErrors = {};
@@ -211,6 +270,70 @@ export default function FitnessGoalPage({
     };
   }
 
+  function validateCustomTargets(): Record<CustomTargetKey, number> | null {
+    const nextErrors: CustomTargetErrors = {};
+    const parsedTargets = {} as Record<CustomTargetKey, number>;
+
+    customTargetFields.forEach((field) => {
+      if (field.key === "caloriesIn") {
+        return;
+      }
+
+      const rawValue = customTargets[field.key];
+      const value = Number(rawValue);
+
+      if (rawValue === "" || Number.isNaN(value)) {
+        nextErrors[field.key] = "Trường này bắt buộc nhập";
+        return;
+      }
+
+      if (value < 0) {
+        nextErrors[field.key] = "Giá trị phải lớn hơn hoặc bằng 0";
+        return;
+      }
+
+      parsedTargets[field.key] = Math.round(value);
+    });
+
+    setCustomTargetErrors(nextErrors);
+
+    if (Object.keys(nextErrors).length > 0) {
+      return null;
+    }
+
+    parsedTargets.caloriesIn = calculateCaloriesFromMacros(
+      parsedTargets.proteinGrams,
+      parsedTargets.carbGrams,
+      parsedTargets.fatGrams,
+    );
+
+    return parsedTargets;
+  }
+
+  function updateCustomMacroField(key: CustomMacroKey, value: string) {
+    setCustomTargets((current) => {
+      const nextTargets = {
+        ...current,
+        [key]: value,
+      };
+      const proteinGrams = Number(nextTargets.proteinGrams) || 0;
+      const carbGrams = Number(nextTargets.carbGrams) || 0;
+      const fatGrams = Number(nextTargets.fatGrams) || 0;
+
+      return {
+        ...nextTargets,
+        caloriesIn: String(
+          calculateCaloriesFromMacros(proteinGrams, carbGrams, fatGrams),
+        ),
+      };
+    });
+    setCustomTargetErrors((current) => ({
+      ...current,
+      [key]: undefined,
+    }));
+    setHasCustomTargetOverride(true);
+  }
+
   function handleCalculate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const input = validate();
@@ -219,7 +342,13 @@ export default function FitnessGoalPage({
       return;
     }
 
-    setResult(calculateFitnessGoal(input));
+    const nextResult = calculateFitnessGoal(input);
+
+    setResult(nextResult);
+    if (!hasCustomTargetOverride) {
+      setCustomTargets(createCustomTargetForm(nextResult));
+      setCustomTargetErrors({});
+    }
     onSyncProfile(input);
     onToast("Đã tính và đồng bộ hồ sơ sang Dashboard");
   }
@@ -234,8 +363,46 @@ export default function FitnessGoalPage({
     const nextResult = calculateFitnessGoal(input);
 
     setResult(nextResult);
+    setCustomTargets(createCustomTargetForm(nextResult));
+    setCustomTargetErrors({});
+    setHasCustomTargetOverride(false);
     onSaveGoal(nextResult);
     onToast("Đã lưu mục tiêu và đồng bộ hồ sơ");
+  }
+
+  function handleSaveCustomGoal() {
+    const input = validate();
+    const parsedTargets = validateCustomTargets();
+
+    if (!input || !parsedTargets) {
+      return;
+    }
+
+    const nextResult = applyCustomTargets(
+      calculateFitnessGoal(input),
+      parsedTargets,
+    );
+
+    setResult(nextResult);
+    setCustomTargets(createCustomTargetForm(nextResult));
+    setHasCustomTargetOverride(true);
+    onSaveGoal(nextResult);
+    onSyncProfile(input);
+    onToast("Đã lưu mục tiêu macro tùy chỉnh");
+  }
+
+  function handleResetCustomTargets() {
+    if (!result) {
+      return;
+    }
+
+    const formulaResult = calculateFitnessGoal(result.input);
+
+    setResult(formulaResult);
+    setCustomTargets(createCustomTargetForm(formulaResult));
+    setCustomTargetErrors({});
+    setHasCustomTargetOverride(false);
+    onToast("Đã đặt lại mục tiêu theo công thức");
   }
 
   return (
@@ -328,6 +495,74 @@ export default function FitnessGoalPage({
                   <p className="text-sm font-semibold">{result.warning}</p>
                 </div>
               )}
+
+              <div className="app-card p-5">
+                <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-500">
+                      Mốc mục tiêu sẽ dùng cho Macro Tracker
+                    </p>
+                    <h3 className="text-lg font-bold text-slate-950">
+                      Tùy chỉnh mục tiêu Macro hằng ngày
+                    </h3>
+                  </div>
+                </div>
+
+                <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                  {customTargetFields.map((field) => (
+                    <label key={field.key} className="block">
+                      <span className="field-label">{field.label}</span>
+                      <div className="relative">
+                        <input
+                          className="field-input pr-14"
+                          min="0"
+                          readOnly={field.isCalculated}
+                          step="1"
+                          type="number"
+                          value={customTargets[field.key]}
+                          onChange={(event) => {
+                            if (field.key !== "caloriesIn") {
+                              updateCustomMacroField(field.key, event.target.value);
+                            }
+                          }}
+                        />
+                        <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-slate-500">
+                          {field.unit}
+                        </span>
+                      </div>
+                      {customTargetErrors[field.key] && (
+                        <p className="field-error">
+                          {customTargetErrors[field.key]}
+                        </p>
+                      )}
+                      {field.key === "caloriesIn" && (
+                        <p className="mt-1 text-xs font-medium text-slate-500">
+                          Calories được tính tự động từ macro: protein/carbs x4, fat x9.
+                        </p>
+                      )}
+                    </label>
+                  ))}
+                </div>
+
+                <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:justify-end">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={handleResetCustomTargets}
+                  >
+                    <Calculator className="h-4 w-4" aria-hidden="true" />
+                    Đặt lại theo công thức
+                  </button>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={handleSaveCustomGoal}
+                  >
+                    <Save className="h-4 w-4" aria-hidden="true" />
+                    Lưu mục tiêu tùy chỉnh
+                  </button>
+                </div>
+              </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
                 {resultMetrics.map((metric) => (

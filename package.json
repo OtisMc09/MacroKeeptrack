@@ -7,6 +7,9 @@
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:web\"",
     "dev:web": "vite --force",
     "dev:server": "tsx server/index.ts",
+    "typecheck:web": "tsc --noEmit",
+    "typecheck:server": "tsc --noEmit -p tsconfig.server.json",
+    "typecheck": "npm run typecheck:web && npm run typecheck:server",
     "build": "tsc --noEmit && vite build",
     "build:github": "tsc --noEmit && vite build --mode github-pages",
     "preview": "vite preview"
